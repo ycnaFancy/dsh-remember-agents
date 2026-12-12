@@ -1,0 +1,42 @@
+# dsh-remember-agents 只做一件事：每一步都把「还活着的子智能体 + 还在跑的后台任务」
+# 重新算一遍，塞进 runtime-context 快照里。
+#
+# 为什么需要它：DSH 现有的完成通知是一条一次性 user 消息（source.kind = tool-jobs /
+# subagent-settled, form = notice）。它会被压缩摘要吃掉、会在 teardown / owner 变更时
+# 被静默丢弃、会在 owner 忙时降级成 inbox 等下次输入。也就是说「子智能体/后台任务存在」
+# 这件事在模型侧是**事件**而不是**状态**。这里的 context provider 每步重算、天然抗压缩。
+#
+# 没有任何工具、没有 MCP、没有 client bundle；代价是空闲时零 token（text 返回空串，
+# 该 prompt section 自动消失）。
+- insert:
+    - id: dsh-remember-agents
+      name: dsh-remember-agents
+      config:
+        # 报「我拥有的、还在活着的子智能体」（running / idle 可续聊两组）
+        subagents: true
+        # 报「我启动的、还在 running/stopping 的后台任务」
+        jobs: true
+        # 每组最多列几条，超出的收敛成「另有 N 个」
+        maxItems: 12
+        # true = 即使某个部署关掉了 runtime context 也照样注入（靠 required 位）
+        required: true
+        # 上下文成本提示：本 turn 一直自己扛、一次都没派过子智能体时，在工具结果旁挂一行对照。
+        # 两条判据取先到者，任一达到阈值即提示，每 turn 最多一次，已派过活则全程静默。
+        costGuard: true
+        # 判据一（PTC 主用）：本 turn 自己调度工具的轮次。
+        # 实测 1592 个 turn：p50=9、p70=33、p90=129、max=3147；其中「≥20 次」的 608 个 turn，
+        # 委托数为 0 —— 这正是「模型把活全自己扛」的形态。取 20 ≈ p72，约 1/4 的 turn 触发。
+        # 注意 PTC 下 run_code 内部的 tools.read/grep 结果不进上下文，字符判据会一路贴地，
+        # 所以 PTC 场景真正起作用的是这一条。
+        dispatchThreshold: 20
+        # 判据二（非 PTC 主用）：本 turn 真正进上下文的字符数。
+        # 实测 p50=1.7 万、p75=8.4 万、p90=24.8 万。取 8 万 ≈ p73；设 <0 可整体关掉保护。
+        costThreshold: 80000
+        # 只读工具保护：达到阈值后，本 turn 的下一次「读类」工具（read / grep / web_fetch ...）返回提示，
+        # 返回一条「先把它交给子智能体」的 Error 结果。每 turn 最多保护一次，已派过活永不保护，
+        # 写盘/跑命令/查状态一律不保护（写盘必须由主控做）。设 false 退回「只提示不保护」。
+        hardBlock: true
+        # 提示是否在 Chat 里显示成一条用户气泡。默认静默：role 仍是 user（模型照收），
+        # 但 source.kind 不是 "user"，客户端把它归类成 context 行并过滤掉，不打断会话。
+        # 排查「提示到底发了没」时临时设 true 就能看见原文。与 dsh-step-pause 同一机制。
+        costGuardShowInChat: false

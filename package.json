@@ -1,0 +1,25 @@
+{
+  "name": "dsh-remember-agents",
+  "version": "0.2.1",
+  "private": true,
+  "type": "module",
+  "description": "Keep active subagents and background jobs visible to DeepSeek Harness, with optional context-cost hints and read-tool protection.",
+  "license": "MIT",
+  "engines": {
+    "dsh": ">=0.2.1-rc.2"
+  },
+  "exports": {
+    ".": "./host/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "host/index.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
