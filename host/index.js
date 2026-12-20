@@ -105,16 +105,42 @@ function shortId(id) {
 }
 
 /**
+ * 从存活子智能体的会话头里读取持久归属。
+ *
+ * 当前内核（@deepseek-ai/dsh 0.3.x）的 AgentRegistry 只有 get/list，没有 isOwnedBy。
+ * 归属写在子会话创建时落下的 SessionHeader 里（dsh-subagent/src/child-agent.ts childSessionMeta）：
+ * origin === "subagent"，parentSession === 直接创建者（父 agent 的 session id）。
+ * 两个字段都在内存里的 child.session.header 上，isOwnedBy 被移除后它仍随对象同步可读，
+ * 也不受插件热重载丢事件影响。
+ *
+ * @param {object} child agents.list() 里的 agent。
+ * @returns {string|undefined} 直接创建者的 session id；不是子智能体或读不到时为 undefined。
+ */
+function durableSubagentOwner(child) {
+  try {
+    const header = child?.session?.header;
+    if (header === void 0 || header === null) return void 0;
+    if (header.origin !== "subagent") return void 0;
+    const parent = header.parentSession;
+    return typeof parent === "string" && parent.length > 0 ? parent : void 0;
+  } catch {
+    return void 0;
+  }
+}
+
+/**
  * 收集「我拥有的、还活着的子智能体」。
  *
- * 判定口径：`ctx.agents.list()` 里 `isOwnedBy(child.id, 当前 agent)` 的实例。
- * 这是 dsh-agent 里唯一权威的父子归属来源（内部比对 `store.get(id)?.owner === owner` 的对象引用）。
+ * 判定口径（按优先级）：
+ *   1. 当前内核：`child.session.header.origin === "subagent"` 且 `parentSession === agent.id`（持久归属）；
+ *   2. 旧内核：`agents.isOwnedBy(child.id, agent)`（0.2.x 的注册表对象引用比对）；
+ *   3. 事件兜底：`subagent/start` 记下的 `parentSessionId === agent.id`。
  * 不能用 `subagents.listChildren()`：那读的是持久化 catalog 投影，与「是否还在跑」无关。
  *
  * @param {object} ctx 插件上下文。
  * @param {object} agent 当前 agent。
  * @param {number} maxItems 每组上限。
- * @param {Map<string, string>} meta 由生命周期事件维护的 id → provider 表。
+ * @param {Map<string, object>} meta 由生命周期事件维护的 id → { provider, parentSessionId, runId } 表。
  * @returns {object[]} 行数据。
  */
 function collectSubagents(ctx, agent, maxItems, meta) {
@@ -133,15 +159,24 @@ function collectSubagents(ctx, agent, maxItems, meta) {
     const id = child.id;
     if (id === void 0) continue;
     let owned = false;
-    try {
-      owned = typeof agents.isOwnedBy === "function" ? agents.isOwnedBy(id, agent) === true : false;
-    } catch {
-      owned = false;
+    const durableOwner = durableSubagentOwner(child);
+    if (durableOwner !== void 0) {
+      owned = durableOwner === agent.id;
+    } else {
+      try {
+        owned = typeof agents.isOwnedBy === "function" ? agents.isOwnedBy(id, agent) === true : false;
+      } catch {
+        owned = false;
+      }
+      if (!owned) {
+        const record = meta.get(String(id));
+        owned = record !== void 0 && record.parentSessionId.length > 0 && record.parentSessionId === agent.id;
+      }
     }
     if (!owned) continue;
     const status = agentStatus(child);
     if (status === "idle") continue;
-    rows.push({ id, provider: meta.get(String(id)) ?? "", status });
+    rows.push({ id, provider: meta.get(String(id))?.provider ?? "", status });
     if (rows.length >= maxItems) break;
   }
   return rows;
@@ -222,7 +257,15 @@ function render(subagents, jobs, maxItems, totalSubagents, totalJobs) {
   const counts = [];
   if (totalSubagents > 0) counts.push(`${totalSubagents} subagent${totalSubagents === 1 ? "" : "s"}`);
   if (totalJobs > 0) counts.push(`${totalJobs} job${totalJobs === 1 ? "" : "s"}`);
-  lines.push(`You still have ${counts.join(" and ")} outstanding. Collect them (job_output, send_message, wait_agent, list_agents) before reporting done.`);
+  lines.push("You still have " + counts.join(" and ") + " outstanding. Do not report done until they settle.");
+  lines.push("How to collect them - these tools are NOT interchangeable:");
+  if (totalSubagents > 0) {
+    lines.push("- Subagents: results arrive as send_message notices. Wait for those messages; do not poll. job_output / job_list only know background jobs, and list_agents only knows durable teammates (spawn_teammate). A one-shot subagent (subagent / subagent_fork / summon_expert*) appears in NEITHER, so feeding its id to job_output returns an unknown-job error. If you need an agent you can query at any time, create it with spawn_teammate instead.");
+  }
+  if (totalJobs > 0) {
+    lines.push("- Background jobs: read results with job_output / job_list, cancel with job_kill. Their ids DO live in the job namespace.");
+  }
+  lines.push("- Never treat a miss from job_output or list_agents as the work being lost: for one-shot subagents those tools simply cannot see them. Just wait for the send_message notices.");
   return lines.join("\n");
 }
 
@@ -238,7 +281,7 @@ function render(subagents, jobs, maxItems, totalSubagents, totalJobs) {
 const DELEGATION_TOOLS = new Set(["subagent", "subagent_fork", "spawn_teammate", "summon_expert", "summon_experts", "summon_expert_team"]);
 
 /**
- * 一个 turn 的保护账本。turn 是自增的（1,2,3...），靠它判断「跨 turn 了」：
+ * 一个 turn 的守卫账本。turn 是自增的（1,2,3...），靠它判断「跨 turn 了」：
  * 宿主 agent/pre-step 带 { turn, step }，step 从 1 起算但同 turn 多 step 时会继续涨，
  * 只有 turn 变化是可靠的「新回合」信号。
  */
@@ -276,7 +319,7 @@ const DEFAULT_COST_THRESHOLD = 80000;
 const DEFAULT_DISPATCH_THRESHOLD = 20;
 
 /**
- * 只读工具保护的候选工具：只有「自己动手读外部内容」这一类会被跳过，其余（写、跑、算、查状态）一律放过。
+ * 硬拦的候选工具：只有「自己动手读外部内容」这一类会被拒，其余（写、跑、算、查状态）一律放过。
  * 理由：该分派的是读取，不是写盘——写盘必须由主控做，交出去只会制造冲突。
  */
 const HARD_BLOCK_TOOLS = new Set([
@@ -377,13 +420,13 @@ export function apply(ctx, config = {}) {
   const maxItems = Number.isSafeInteger(config.maxItems) && config.maxItems > 0 ? config.maxItems : DEFAULT_MAX_ITEMS;
   const required = config.required !== false;
   /*
-   * 成本保护：本 turn 把多少字符塞进了上下文、又一直没派活时，在工具结果旁挂一行成本对照。
+   * 成本守卫：本 turn 把多少字符塞进了上下文、又一直没派活时，在工具结果旁挂一行成本对照。
    * 默认开启；costThreshold < 0 可整体关掉（不需要改代码）。
    */
   const wantCostGuard = config.costGuard !== false && !(Number.isFinite(config.costThreshold) && config.costThreshold < 0);
   const costThreshold = Number.isFinite(config.costThreshold) && config.costThreshold > 0 ? config.costThreshold : DEFAULT_COST_THRESHOLD;
   const dispatchThreshold = Number.isFinite(config.dispatchThreshold) && config.dispatchThreshold > 0 ? config.dispatchThreshold : DEFAULT_DISPATCH_THRESHOLD;
-  /* 越线后是否只读工具保护一次读工具。默认开；hardBlock: false 退化成纯提示。 */
+  /* 越线后是否硬拦一次读工具。默认开；hardBlock: false 退化成纯提示。 */
   const wantHardBlock = config.hardBlock !== false;
   /*
    * 提示是否在 Chat 里显示成一条用户气泡。默认静默（false）：模型照收，人不被打断。
@@ -391,7 +434,7 @@ export function apply(ctx, config = {}) {
    */
   const showGuardInChat = config.costGuardShowInChat === true;
 
-  /* 子智能体 id → provider 名。start/end 事件是唯一能拿到 provider 的同步来源。 */
+  /* 子智能体 id → { provider, parentSessionId, runId }。事件是 provider 的同步来源，也在会话头不可用时兜底归属。 */
   const meta = new Map();
 
   /** order 用已登记的名字取，未登记的名字 getContextOrder 返回 undefined 会直接 TypeError。 */
@@ -405,7 +448,7 @@ export function apply(ctx, config = {}) {
 
     /*
      * 兜底账本。pipeline.createExecution 只在 exec.agent !== undefined 时才把 agent 放进执行对象，
-     * 某些工具（或未来的执行器）可能不带 agent。没有兜底，保护会静默一次都不记账——
+     * 某些工具（或未来的执行器）可能不带 agent。没有兜底，守卫会静默一次都不记账——
      * 这正是「装了没反应」的典型形态，所以宁可退化成单账本，也要记账。
      */
     const FALLBACK_LEDGER_KEY = Symbol("remember-agents-fallback");
@@ -416,7 +459,7 @@ export function apply(ctx, config = {}) {
       if (agent === void 0 || agent === null) {
         if (!sawAgentlessExec) {
           sawAgentlessExec = true;
-          trace("保护收到不带 agent 的执行，已退化为兜底账本");
+          trace("守卫收到不带 agent 的执行，已退化为兜底账本");
         }
         let fallback = costState.get(FALLBACK_LEDGER_KEY);
         if (fallback === void 0) {
@@ -447,19 +490,19 @@ export function apply(ctx, config = {}) {
         const fb = costState.get(FALLBACK_LEDGER_KEY);
         if (fb !== void 0) resetLedger(fb, turn);
       } catch (error) {
-        trace("保护清零异常 " + String(error && error.stack || error));
+        trace("守卫清零异常 " + String(error && error.stack || error));
       }
       return next();
     }));
 
     /*
-     * 只读工具保护分支：越过阈值之后，下一次「自己动手读」会被跳过一次，把成本直接压到模型面前。
+     * 硬拦分支：越过阈值之后，下一次「自己动手读」会被拒一次，把成本直接压到模型面前。
      *
      * 为什么需要这一层：判据写进系统提示后实测 18/18 个新会话里只有 1 个真派过活，
      * 说明「软建议」对行为没有约束力。软提示只在工具结果旁挂一行字，模型可以照读不误；
      * 而 tools/pre-execute 返回 { kind: "deny", reason } 时，pipeline.prepare() 会直接把这次调用
-     * 变成 isError 的结果，模型必须换一条路走。每 turn 只保护一次（ledger.blocked 守住），
-     * 且本 turn 已经派过活就永不保护，避免打断本来就该串行读的链路。
+     * 变成 isError 的结果，模型必须换一条路走。每 turn 只拦一次（ledger.blocked 守住），
+     * 且本 turn 已经派过活就永不拦，避免打断本来就该串行读的链路。
      */
     disposers.push(ctx.on("tools/pre-execute", (exec, next) => {
       try {
@@ -476,10 +519,10 @@ export function apply(ctx, config = {}) {
         const reason = "Delegation guard: this turn has already run " + ledger.dispatches + " tool round-trips on your own"
           + (overChars ? " and pulled about " + Math.round(ledger.chars / 1000) + "k characters into this conversation" : "")
           + ", and none of it was delegated. This one read is refused so the cost is visible instead of silent. Hand this slice to a subagent — tools.subagent({ description, prompt }) — and it will read in its own context and return only the conclusion. If this specific file must be read here, say so in one line and read it directly; the guard blocks at most one read per turn.";
-        trace("只读工具保护触发 dispatches=" + ledger.dispatches + " chars=" + ledger.chars + " 工具=" + name);
+        trace("硬拦触发 dispatches=" + ledger.dispatches + " chars=" + ledger.chars + " 工具=" + name);
         return { kind: "deny", reason };
       } catch (error) {
-        trace("只读工具保护异常 " + String(error && error.stack || error));
+        trace("硬拦异常 " + String(error && error.stack || error));
         return next();
       }
     }));
@@ -487,7 +530,7 @@ export function apply(ctx, config = {}) {
     /*
      * 主钩子：在工具结果落定之后累加字符数，越过阈值且本 turn 还没派过活时，
      * 用 additionalContexts 挂一条提示（宿主 tools/post-execute 唯一采纳的插件副通道）。
-     * 任何异常都吞掉——保护是辅助，不许影响工具本身。
+     * 任何异常都吞掉——守卫是辅助，不许影响工具本身。
      */
     disposers.push(ctx.on("tools/post-execute", async (exec, result, next) => {
       const decision = await next();
@@ -516,22 +559,31 @@ export function apply(ctx, config = {}) {
         trace("成本提示触发 chars=" + ledger.chars + " dispatches=" + ledger.dispatches + " 工具=" + name);
         return { ...decision, additionalContexts: [...existing, entry] };
       } catch (error) {
-        trace("成本保护异常 " + String(error && error.stack || error));
+        trace("成本守卫异常 " + String(error && error.stack || error));
         return decision;
       }
     }));
 
-    /* 记账：让列表里能显示 provider，否则只剩一串 id。 */
+    /*
+     * 记账：让列表里能显示 provider，否则只剩一串 id；顺带留下 start 的 parentSessionId 作为归属兜底。
+     * runId 用于配对：子智能体 idle 收尾后再次被唤醒会生成新的 runId，迟到的旧 end 不能抹掉新记录。
+     */
     disposers.push(ctx.on("subagent/start", (info) => {
       const id = info?.id;
-      if (id === void 0) return;
+      if (id === void 0 || id === null) return;
       const provider = typeof info?.provider === "string" ? info.provider : "";
-      meta.set(String(id), provider);
+      const parentSessionId = typeof info?.parentSessionId === "string" ? info.parentSessionId : "";
+      const runId = info?.runId === void 0 || info?.runId === null ? "" : String(info.runId);
+      meta.set(String(id), { provider, parentSessionId, runId });
     }));
     disposers.push(ctx.on("subagent/end", (info) => {
       const id = info?.id;
-      if (id === void 0) return;
-      meta.delete(String(id));
+      if (id === void 0 || id === null) return;
+      const key = String(id);
+      const record = meta.get(key);
+      if (record === void 0) return;
+      if (info?.runId !== void 0 && info?.runId !== null && record.runId.length > 0 && String(info.runId) !== record.runId) return;
+      meta.delete(key);
     }));
 
     disposers.push(ctx.systemPrompt.context({

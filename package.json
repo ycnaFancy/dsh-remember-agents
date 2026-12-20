@@ -1,12 +1,17 @@
 {
   "name": "dsh-remember-agents",
-  "version": "0.2.1",
+  "version": "0.2.3",
   "private": true,
   "type": "module",
   "description": "Keep active subagents and background jobs visible to DeepSeek Harness, with optional context-cost hints and read-tool protection.",
   "license": "MIT",
   "engines": {
     "dsh": ">=0.2.1-rc.2"
+  },
+  "scripts": {
+    "test": "node --test test/host.test.mjs",
+    "test:contract": "node test/contract-current-kernel.mjs",
+    "verify": "node --test test/host.test.mjs && node test/contract-current-kernel.mjs"
   },
   "exports": {
     ".": "./host/index.js",

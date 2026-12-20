@@ -6,10 +6,10 @@
 
 - 注册 `ctx.systemPrompt.context()` provider，每一步重新计算运行上下文片段。
 - 空闲时返回空文本，该提示段自动从上下文中消失，不占用常规 token。
-- 子智能体：显示由当前 agent 拥有、状态为运行或可续聊的条目；空闲条目单列。
+- 子智能体：显示由当前 agent 直接创建、仍存活且状态不是 `idle` 的条目。
 - 后台任务：显示由当前 agent 启动且处于运行或停止中状态的任务。
 - 上下文成本提示：按每轮工具调度次数或进入上下文的字符数触发，任一超过阈值即提示，每轮最多一次；已经派发过子智能体则全程静默。
-- 只读工具保护：达到阈值后，仅对下一次读类工具调用生效，写盘、命令执行和状态查询不受影响。
+- 只读工具硬拦：达到阈值后，仅对下一次读类工具调用生效，写盘、命令执行和状态查询不受影响。
 
 ## 配置
 
@@ -35,6 +35,7 @@
 dsh-remember-agents/
 ├─ host/index.js      上下文 provider 与成本提示逻辑
 ├─ cordis.patch.yml   插件注册与配置
+├─ test/               单元测试与当前内核契约检查
 ├─ INSTALL.md         安装说明
 ├─ package.json
 └─ README.md
@@ -42,8 +43,25 @@ dsh-remember-agents/
 
 ## 环境要求
 
-- DeepSeek Harness 0.2.1-rc.2 及以上。
+- DeepSeek Harness 0.2.1-rc.2 及以上（`engines.dsh`）；当前版本在 0.3.0-rc.4 上验证。
 - 无额外依赖，无 client bundle。
+
+### 子智能体归属（0.2.3）
+
+0.3.x 内核的 `AgentRegistry` 只暴露 `get(id)` 与 `list()`，已移除旧版 `isOwnedBy(id, owner)`；继续只调用它会让子智能体清单恒为空。0.2.3 改为优先读取存活子智能体会话头里的持久归属：`child.session.header.origin === "subagent"` 且 `parentSession === 当前 agent.id`。旧内核没有该会话头时回退到 `agents.isOwnedBy`，再回退到 `subagent/start` 事件的 `parentSessionId`（`end` 按 `runId` 配对，避免迟到的旧结束事件抹掉新记录）。
+
+0.2.2 同时修正了清单尾部的收集指引：明确 `job_output` / `job_list` 只认后台任务、`list_agents` 只认持久队友，一次性子智能体的结果只通过 `send_message` 通知送达，不能拿 job 工具轮询。
+
+## 测试
+
+```bash
+node --test test/host.test.mjs
+node test/contract-current-kernel.mjs
+# 当前内核不在默认安装位置时：
+DSH_KERNEL_DIR="<node_modules>/@deepseek-ai/dsh" node test/contract-current-kernel.mjs
+```
+
+契约脚本只读已安装内核源码与 `package.json`，核对版本范围、服务名、事件载荷、`SessionHeader` 与工具钩子形状。
 
 ## 安装
 

@@ -51,13 +51,18 @@ Subagents you own and that are still alive (1):
 - child-xxxx — running
 Background jobs you started and that are still in flight (1):
 - [bash] job-xxxx "run tests" — running
-You still have 1 subagent and 1 job outstanding. Collect them (job_output, send_message,
-wait_agent, list_agents) before reporting done.
+You still have 1 subagent and 1 job outstanding. Do not report done until they settle.
+How to collect them - these tools are NOT interchangeable:
+- Subagents: results arrive as send_message notices. Wait for those messages; do not poll. job_output / job_list only know background jobs, and list_agents only knows durable teammates (spawn_teammate). A one-shot subagent (subagent / subagent_fork / summon_expert*) appears in NEITHER, so feeding its id to job_output returns an unknown-job error. If you need an agent you can query at any time, create it with spawn_teammate instead.
+- Background jobs: read results with job_output / job_list, cancel with job_kill. Their ids DO live in the job namespace.
+- Never treat a miss from job_output or list_agents as the work being lost: for one-shot subagents those tools simply cannot see them. Just wait for the send_message notices.
 ```
 
 什么都不在跑时，这一段整段消失，不占 token。
 
 快速自检：开一个后台任务（`Start-Sleep -Seconds 300`），看下一步的 runtime-context 有没有它。
+
+子智能体清单一行为空时先看版本：0.2.3 起以 `child.session.header`（`origin: "subagent"` + `parentSession`）判定归属，适配已移除 `agents.isOwnedBy` 的 DSH 0.3.x；缺会话头的旧内核仍回退 `isOwnedBy` 与 `subagent/start` 事件记录。
 
 ## 4.5 提示是静默的（0.2.1 起）
 
@@ -88,7 +93,7 @@ config 里没有 `costGuard` 说明跑的是旧代码（`node_modules` 里没覆
 
 ```
 成本提示触发 chars=xxxx dispatches=21 工具=read
-只读工具保护触发 dispatches=21 chars=xxxx 工具=grep
+硬拦触发 dispatches=21 chars=xxxx 工具=grep
 ```
 
 模型侧可见效果：工具结果旁多一条 `Delegation check: this turn has run 21 separate tool round-trips...`，
