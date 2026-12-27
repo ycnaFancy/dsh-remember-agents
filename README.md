@@ -43,10 +43,12 @@ dsh-remember-agents/
 
 ## 环境要求
 
-- DeepSeek Harness 0.2.1-rc.2 及以上（`engines.dsh`）；当前版本在 0.3.0-rc.4 上验证。
+- DeepSeek Harness 0.4.0-rc.1 及以上（`engines.dsh: ^0.4.0-rc.1`）；当前版本在 0.4.0-rc.1（Cordis 4.3.0）上验证，契约测试 10/10 通过。旧内核请使用 0.2.x。
 - 无额外依赖，无 client bundle。
 
 ### 子智能体归属（0.2.3）
+
+0.3.0 仅做 0.4.0-rc.1 兼容声明与回归（`engines.dsh`、README、`test/contract-current-kernel.mjs` 对运行中内核的检查方式），`host/index.js` 无改动；0.4.0-rc.1 的 `ctx.agents`、`agent/pre-step`、`subagent/start|end`、`ctx.systemPrompt.context`、`tools/pre-execute|post-execute`、`ctx.jobs.list(caller)` 契约全部保持。
 
 0.3.x 内核的 `AgentRegistry` 只暴露 `get(id)` 与 `list()`，已移除旧版 `isOwnedBy(id, owner)`；继续只调用它会让子智能体清单恒为空。0.2.3 改为优先读取存活子智能体会话头里的持久归属：`child.session.header.origin === "subagent"` 且 `parentSession === 当前 agent.id`。旧内核没有该会话头时回退到 `agents.isOwnedBy`，再回退到 `subagent/start` 事件的 `parentSessionId`（`end` 按 `runId` 配对，避免迟到的旧结束事件抹掉新记录）。
 
